@@ -1,11 +1,12 @@
 import os
+import hmac
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Literal, Optional
 
 import anthropic
 from fastapi import FastAPI, Header, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import mars_router
 
@@ -33,10 +34,23 @@ def _get_client() -> anthropic.Anthropic:
 
 
 def _require_api_key(x_api_key: Optional[str]) -> None:
-    """Raise 401 if the provided key does not match MARS_API_KEY."""
-    expected = os.getenv("MARS_API_KEY")
-    if not expected or x_api_key != expected:
+    """Fail closed when config or an exact bearer-equivalent token is missing."""
+    expected = os.getenv("MARS_API_KEY", "")
+    if len(expected.encode("utf-8")) < 32:
+        raise HTTPException(status_code=503, detail="MARS authentication not configured")
+    if not x_api_key or not hmac.compare_digest(x_api_key, expected):
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
+
+
+def _require_inference_enabled() -> None:
+    """Disable paid provider inference by default; a configured key is not approval."""
+    if os.getenv("MARS_INFERENCE_ENABLED", "").lower() != "true":
+        raise HTTPException(status_code=503, detail="Model inference is disabled")
+    if not os.getenv("ANTHROPIC_API_KEY"):
+        raise HTTPException(status_code=503, detail="Model provider is not configured")
+    if not os.getenv("MARS_STANDARD_MODEL") or not os.getenv("MARS_DEEP_MODEL"):
+        raise HTTPException(status_code=503, detail="Explicit supported model IDs required")
+
 
 
 def _upstream_error(exc: Exception) -> HTTPException:
@@ -52,24 +66,24 @@ def _upstream_error(exc: Exception) -> HTTPException:
 
 
 class ReasonRequest(BaseModel):
-    query: str
+    query: str = Field(min_length=1, max_length=12000)
     # Caps the deep path only; the standard path uses MARS_STANDARD_MAX_TOKENS.
-    max_tokens: Optional[int] = None
+    max_tokens: Optional[int] = Field(default=None, ge=1, le=4096)
     # auto: cheap pass first, escalate to deep only when uncertain (default).
     # standard: cheap pass + score, never escalate. deep: always deep.
     route: Optional[Literal["auto", "standard", "deep"]] = None
 
 
 class MetacognizeRequest(BaseModel):
-    reasoning: str
-    context: Optional[str] = None
-    max_tokens: int = 4096
+    reasoning: str = Field(min_length=1, max_length=12000)
+    context: Optional[str] = Field(default=None, max_length=4000)
+    max_tokens: int = Field(default=4096, ge=1, le=4096)
 
 
 class OptimizeRequest(BaseModel):
-    task: str
+    task: str = Field(min_length=1, max_length=12000)
     iterations: int = 3
-    max_tokens: int = 4096
+    max_tokens: int = Field(default=4096, ge=1, le=4096)
 
 
 class NWUPayload(BaseModel):
@@ -136,6 +150,7 @@ def reason(request: ReasonRequest, x_api_key: Optional[str] = Header(None)):
     unscored). The `route` object in the response says which path answered and why.
     """
     _require_api_key(x_api_key)
+    _require_inference_enabled()
     client = _get_client()
     try:
         result = mars_router.run(
@@ -155,7 +170,7 @@ def reason(request: ReasonRequest, x_api_key: Optional[str] = Header(None)):
 def routing_stats(x_api_key: Optional[str] = Header(None)):
     """In-memory routing counters since process start: how often the deep path runs."""
     _require_api_key(x_api_key)
-    return mars_router.STATS.snapshot()
+    return {**mars_router.STATS.snapshot(), "durable": False, "scope": "process_local"}
 
 
 @app.post("/api/metacognize", tags=["reasoning"])
@@ -165,6 +180,7 @@ def metacognize(
 ):
     """Metacognitive self-reflection endpoint."""
     _require_api_key(x_api_key)
+    _require_inference_enabled()
     client = _get_client()
     context_block = f"\n\nAdditional context: {request.context}" if request.context else ""
     prompt = (
@@ -194,6 +210,7 @@ def optimize(
 ):
     """Iterative self-optimization endpoint (1–5 iterations)."""
     _require_api_key(x_api_key)
+    _require_inference_enabled()
     iterations = max(1, min(request.iterations, 5))
     client = _get_client()
 
@@ -245,7 +262,7 @@ async def nwu_listener(data: NWUPayload):
         return {
             "status": "acknowledged",
             "nwu_receipt": datetime.now(timezone.utc).isoformat(),
-            "action": "queued_for_processing",
+            "action": "acknowledged_no_execution",
             "opportunity_id": opportunity.get("id") if isinstance(opportunity, dict) else None,
         }
 
