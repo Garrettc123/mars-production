@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 
-VALID_KEY = "test-mars-key"
+VALID_KEY = "test-mars-key-of-at-least-thirty-two-characters"
 NWU_TOKEN = "test-nwu-token"
 
 
@@ -27,6 +27,9 @@ def _make_mock_response(text: str = "mock reasoning output", stop_reason: str = 
 def set_env_vars(monkeypatch):
     monkeypatch.setenv("MARS_API_KEY", VALID_KEY)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
+    monkeypatch.setenv("MARS_INFERENCE_ENABLED", "true")
+    monkeypatch.setenv("MARS_STANDARD_MODEL", "test-standard-model")
+    monkeypatch.setenv("MARS_DEEP_MODEL", "test-deep-model")
     monkeypatch.setenv("INTERNAL_AGENT_TOKEN", NWU_TOKEN)
     monkeypatch.setenv("MARS_THRESHOLD", "0.50")
     monkeypatch.setenv("MARS_DEFAULT_ROUTE", "auto")
@@ -70,6 +73,31 @@ class TestStatus:
         assert "model" in data
         assert "routing" in data
         assert data["routing"]["score_version"]
+
+
+class TestInferenceSafety:
+    def test_inference_disabled_without_opt_in(self, client, monkeypatch, mock_anthropic):
+        monkeypatch.setenv("MARS_INFERENCE_ENABLED", "false")
+        result = client.post("/api/reason", json={"query": "test"},
+                             headers={"x-api-key": VALID_KEY})
+        assert result.status_code == 503
+        mock_anthropic.messages.create.assert_not_called()
+
+    def test_missing_configured_secret_denies(self, client, monkeypatch):
+        monkeypatch.delenv("MARS_API_KEY", raising=False)
+        assert client.post("/api/reason", json={"query": "test"}).status_code == 503
+
+    def test_large_token_count_rejected_before_model_call(self, client, mock_anthropic):
+        response = client.post("/api/reason", json={"query": "test", "max_tokens": 1000000},
+                               headers={"x-api-key": VALID_KEY})
+        assert response.status_code == 422
+        mock_anthropic.messages.create.assert_not_called()
+
+    def test_acknowledgment_not_claimed_to_be_queued(self, client):
+        payload = {"nwu_version": "1.0", "event_type": "opportunity_detected",
+                   "source": "scout", "target": "mars", "auth_token": NWU_TOKEN,
+                   "payload": {"id": "opp-1"}, "timestamp": "2026-09-16T00:00:00Z"}
+        assert client.post("/nwu-listener", json=payload).json()["action"] == "acknowledged_no_execution"
 
 
 class TestReason:
