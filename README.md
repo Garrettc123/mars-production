@@ -37,3 +37,13 @@ pytest tests/ --cov=mars_api --cov-fail-under=80 -v
 ```
 
 All Anthropic calls are mocked. No live credits required.
+
+
+## Vercel entrypoint (no release enabled)
+
+`pyproject.toml` explicitly selects `mars_api:app` for Vercel's Python
+runtime. The same application remains the Docker/Railway entrypoint.
+`tests/test_vercel_entrypoint.py` loads the configured module and checks
+liveness locally without a model call. This does not provision credentials,
+unpause builds, or prove deployed model availability, authorization, or
+spend controls. Those require a separately reviewed release.
